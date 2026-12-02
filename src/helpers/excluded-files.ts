@@ -81,10 +81,19 @@ function parseTsConfigExclude(content: string): string[] {
 function matchesGitPattern(filePath: string, pattern: string): boolean {
   if (!pattern) return false;
 
-  if (pattern.includes("/")) {
-    return minimatch(filePath, pattern, { matchBase: false });
+  // Git treats a leading slash as an anchor to the repository root, while file paths from
+  // the diff API are already root-relative. Without stripping it, patterns such as
+  // "/dist/**" or "/package-lock.json" never match "dist/index.js" or "package-lock.json".
+  const normalizedPath = filePath.replace(/^\.?\//, "");
+  const normalizedPattern = pattern.replace(/^\/+/, "");
+  if (!normalizedPattern) return false;
+
+  if (normalizedPattern.includes("/")) {
+    return minimatch(normalizedPath, normalizedPattern, { matchBase: false });
   } else {
-    return minimatch(basename(filePath), pattern) || minimatch(filePath, `**/${pattern}`);
+    return (
+      minimatch(basename(normalizedPath), normalizedPattern) || minimatch(normalizedPath, `**/${normalizedPattern}`)
+    );
   }
 }
 

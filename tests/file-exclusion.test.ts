@@ -196,3 +196,51 @@ describe("getExcludedFiles tests", () => {
     expect(result).toEqual(defaults);
   });
 });
+
+describe("leading-slash pattern normalization (#260)", () => {
+  const reviewIncentivizer = new ReviewIncentivizerModule(ctx);
+
+  it("excludes files matched by root-anchored gitattributes patterns", async () => {
+    jest.spyOn(ReviewIncentivizerModule.prototype, "getTripleDotDiffAsObject").mockResolvedValue({
+      "dist/bundle.generated.ts": { addition: 500, deletion: 10 },
+      "src/index.ts": { addition: 30, deletion: 5 },
+    });
+    mockGetContent.mockImplementation((params) => {
+      if (params?.path === ".gitattributes") return mockFileResponse("/dist/** linguist-generated");
+      return mockNotFoundError();
+    });
+    const patterns = await getExcludedFiles(ctx, "test-owner", "test-repo", "main");
+    const result = await reviewIncentivizer.getReviewableDiff(
+      "owner",
+      "repo",
+      "baseSha",
+      "headSha",
+      new PullRequestData({} as never, "test-owner", "test-repo", 1),
+      patterns
+    );
+    // Without normalization "/dist/**" never matches, and the default "!*.ts" rule would
+    // re-include the generated .ts bundle; with it, only src/index.ts is reviewable.
+    expect(result).toEqual({ addition: 30, deletion: 5 });
+  });
+
+  it("still excludes non-anchored patterns and keeps untracked files", async () => {
+    jest.spyOn(ReviewIncentivizerModule.prototype, "getTripleDotDiffAsObject").mockResolvedValue({
+      "vendor/deep/file.gen.ts": { addition: 500, deletion: 10 },
+      "src/main.ts": { addition: 30, deletion: 5 },
+    });
+    mockGetContent.mockImplementation((params) => {
+      if (params?.path === ".gitattributes") return mockFileResponse("/vendor/** linguist-generated");
+      return mockNotFoundError();
+    });
+    const patterns = await getExcludedFiles(ctx, "test-owner", "test-repo", "main");
+    const result = await reviewIncentivizer.getReviewableDiff(
+      "owner",
+      "repo",
+      "baseSha",
+      "headSha",
+      new PullRequestData({} as never, "test-owner", "test-repo", 1),
+      patterns
+    );
+    expect(result).toEqual({ addition: 30, deletion: 5 });
+  });
+});

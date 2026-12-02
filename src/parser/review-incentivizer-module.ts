@@ -19,6 +19,20 @@ interface CommitDiff {
   };
 }
 
+/**
+ * Only conclusive review submissions (approval or changes requested) are eligible
+ * for review diff credit. Reviews left as "commented" do not receive review credit,
+ * and an approval carrying no review body (e.g. an empty click-through approval
+ * issued after a previous comment review) must not double-credit the same diff.
+ * See https://github.com/ubiquity-os-marketplace/text-conversation-rewards/issues/260
+ */
+const CREDITABLE_REVIEW_STATES = new Set(["APPROVED", "CHANGES_REQUESTED"]);
+
+interface NetDiff {
+  additions: number;
+  deletions: number;
+}
+
 export class ReviewIncentivizerModule extends BaseModule {
   private readonly _configuration: ReviewIncentivizerConfiguration | null =
     this.context.config.incentives.reviewIncentivizer;
@@ -139,11 +153,24 @@ export class ReviewIncentivizerModule extends BaseModule {
       throw this.context.logger.error("Could not fetch base commit for this pull request");
     }
     const excludedFilePatterns = await getExcludedFiles(this.context, baseOwner, baseRepo, baseRef);
-    for (const [i, currentReview] of reviewsByUser.entries()) {
+
+    // Cap the cumulative credit per reviewer to the net diff of the pull request so that
+    // reworked/reviewed-again lines are not counted multiple times (e.g. 9000 lines credited
+    // on a 6000-line pull request). If the metadata fetch fails we fall back to uncapped.
+    const netLimits = await this.getPullNetDiff(baseOwner, baseRepo, pullNumber);
+    let creditedAdditions = 0;
+    let creditedDeletions = 0;
+
+    // Track the last commit for which credit was granted so skipped or inconclusive
+    // reviews neither create calculation gaps nor re-credit an already-reviewed range.
+    let lastCreditedCommitSha = firstCommitSha;
+
+    for (const currentReview of reviewsByUser) {
       if (!currentReview.commit_id) continue;
 
-      const previousReview = reviewsByUser[i - 1];
-      const baseSha = previousReview?.commit_id ? previousReview.commit_id : firstCommitSha;
+      if (!this.isCreditableReview(currentReview, reviews.length > 0)) continue;
+
+      const baseSha = lastCreditedCommitSha;
       const headSha = `${headOwnerRepo.replace("/", ":")}:${currentReview.commit_id}`;
 
       if (headSha && baseSha !== currentReview.commit_id) {
@@ -156,19 +183,26 @@ export class ReviewIncentivizerModule extends BaseModule {
             prData,
             excludedFilePatterns
           );
+          const addition = Math.min(reviewEffect.addition, Math.max(0, netLimits.additions - creditedAdditions));
+          const deletion = Math.min(reviewEffect.deletion, Math.max(0, netLimits.deletions - creditedDeletions));
+          creditedAdditions += addition;
+          creditedDeletions += deletion;
           this.context.logger.debug("Fetched diff between commits", {
             baseOwner,
             baseRepo,
             baseSha,
             headSha,
             reviewEffect,
+            addition,
+            deletion,
           });
           reviews.push({
             reviewId: currentReview.id,
-            effect: reviewEffect,
-            reward: ((reviewEffect.addition + reviewEffect.deletion) * priority) / this._baseRate,
+            effect: { addition, deletion },
+            reward: ((addition + deletion) * priority) / this._baseRate,
             priority: priority,
           });
+          lastCreditedCommitSha = currentReview.commit_id;
         } catch (e) {
           this.context.logger.error(`Failed to get diff between commits ${baseSha} and ${headSha}:`, { e });
         }
@@ -176,6 +210,51 @@ export class ReviewIncentivizerModule extends BaseModule {
     }
 
     return reviews;
+  }
+
+  /**
+   * A review earns diff credit only when it is conclusive (approval or changes
+   * requested). An approval without a review body adds no new review work once
+   * the user already has credit on the pull request, so it is skipped to prevent
+   * the same diff being credited twice.
+   */
+  private isCreditableReview(review: GitHubPullRequestReviewState, hasPriorCredit: boolean): boolean {
+    if (!CREDITABLE_REVIEW_STATES.has(review.state)) {
+      this.context.logger.debug("Review is not conclusive (APPROVED/CHANGES_REQUESTED), skipping review credit", {
+        reviewId: review.id,
+        state: review.state,
+      });
+      return false;
+    }
+    if (hasPriorCredit && !review.body?.trim()) {
+      this.context.logger.debug("Empty approval after a previous credited review, skipping to avoid double credit", {
+        reviewId: review.id,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Net additions/deletions for the whole pull request, used to cap cumulative
+   * review diff credit per reviewer. Returns Infinity limits when unavailable.
+   */
+  private async getPullNetDiff(owner: string, repo: string, pullNumber: number): Promise<NetDiff> {
+    try {
+      const response = await this.context.octokit.rest.pulls.get({ owner, repo, pull_number: pullNumber });
+      return {
+        additions: response.data.additions ?? Number.POSITIVE_INFINITY,
+        deletions: response.data.deletions ?? Number.POSITIVE_INFINITY,
+      };
+    } catch (e) {
+      this.context.logger.warn("Could not fetch pull request net diff limits, review credit will not be capped", {
+        owner,
+        repo,
+        pullNumber,
+        e,
+      });
+      return { additions: Number.POSITIVE_INFINITY, deletions: Number.POSITIVE_INFINITY };
+    }
   }
 
   get enabled(): boolean {

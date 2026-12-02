@@ -4,6 +4,7 @@ import { RestEndpointMethodTypes } from "@octokit/rest";
 import { customOctokit as Octokit } from "@ubiquity-os/plugin-sdk/octokit";
 import { Logs } from "@ubiquity-os/ubiquity-os-logger";
 import { PullRequestData } from "../src/helpers/pull-request-data";
+import { ReviewIncentivizerModule } from "../src/parser/review-incentivizer-module";
 import { parseGitHubUrl } from "../src/start";
 import { ContextPlugin } from "../src/types/plugin-input";
 import { db, db as mockDb } from "./__mocks__/db";
@@ -242,5 +243,108 @@ describe("Review Incentivizer", () => {
     expect(diff["added.txt"]).toEqual({ addition: 10, deletion: 5 });
     expect(diff["modified.txt"]).toEqual({ addition: 2, deletion: 1 });
     expect(diff["removed.txt"]).toEqual(undefined);
+  });
+});
+
+describe("Review credit filtering and capping (#260)", () => {
+  const makeCtx = (pullMeta: { additions: number; deletions: number }) =>
+    ({
+      ...ctx,
+      octokit: {
+        ...ctx.octokit,
+        rest: {
+          ...ctx.octokit.rest,
+          repos: {
+            ...ctx.octokit.rest.repos,
+            getContent: jest.fn().mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }) as never),
+          },
+          pulls: { get: jest.fn().mockResolvedValue({ data: pullMeta } as never) },
+        },
+      },
+    }) as unknown as ContextPlugin;
+
+  const review = (id: number, state: string, body: string, commitId: string) =>
+    ({
+      id,
+      state,
+      body,
+      commit_id: commitId,
+      user: { login: "bob" },
+      pull_request_url: "https://api.github.com/repos/ubiquity-os/conversation-rewards/pulls/12",
+    }) as never;
+
+  const setup = (module: ReviewIncentivizerModule, diffs: Record<string, { addition: number; deletion: number }>[]) => {
+    jest.spyOn(PullRequestData.prototype, "fetchData").mockResolvedValue(undefined);
+    jest
+      .spyOn(PullRequestData.prototype, "pullCommits", "get")
+      .mockReturnValue([{ sha: "c0", parentCount: 1, parents: [{ sha: "base1" }] }] as never);
+    jest
+      .spyOn(PullRequestData.prototype, "fileList", "get")
+      .mockReturnValue([{ filename: "src/a.ts", additions: 10, deletions: 1 }] as never);
+    let call = 0;
+    jest
+      .spyOn(ReviewIncentivizerModule.prototype, "getTripleDotDiffAsObject")
+      .mockImplementation(async () => diffs[Math.min(call++, diffs.length - 1)]);
+  };
+
+  it("skips non-conclusive reviews and empty follow-up approvals (no double credit)", async () => {
+    const module = new ReviewIncentivizerModule(makeCtx({ additions: 1000, deletions: 500 }));
+    setup(module, [{ "src/a.ts": { addition: 400, deletion: 100 } }]);
+
+    const reviews =
+      (await module.fetchReviewDiffRewards(
+        "ubiquity-os",
+        "conversation-rewards",
+        "main",
+        "fork/repo",
+        [
+          review(1, "CHANGES_REQUESTED", "fix X", "c1"),
+          review(2, "COMMENTED", "ping", "c1b"),
+          review(3, "APPROVED", "", "c2"),
+        ],
+        100
+      )) ?? [];
+
+    expect(reviews.map((r) => r.reviewId)).toEqual([1]);
+    expect(reviews[0].effect).toEqual({ addition: 400, deletion: 100 });
+  });
+
+  it("caps cumulative credit to the pull request net diff", async () => {
+    const module = new ReviewIncentivizerModule(makeCtx({ additions: 3000, deletions: 2000 }));
+    setup(module, [
+      { "src/a.ts": { addition: 5000, deletion: 4000 } },
+      { "src/a.ts": { addition: 2000, deletion: 1000 } },
+    ]);
+
+    const reviews =
+      (await module.fetchReviewDiffRewards(
+        "ubiquity-os",
+        "conversation-rewards",
+        "main",
+        "fork/repo",
+        [review(1, "APPROVED", "LGTM", "c1"), review(2, "CHANGES_REQUESTED", "rework", "c2")],
+        100
+      )) ?? [];
+
+    expect(reviews).toHaveLength(2);
+    expect(reviews[0].effect).toEqual({ addition: 3000, deletion: 2000 });
+    expect(reviews[1].effect).toEqual({ addition: 0, deletion: 0 });
+  });
+
+  it("credits a lone empty approval since it is the only conclusive review", async () => {
+    const module = new ReviewIncentivizerModule(makeCtx({ additions: 1000, deletions: 500 }));
+    setup(module, [{ "src/a.ts": { addition: 600, deletion: 200 } }]);
+
+    const reviews =
+      (await module.fetchReviewDiffRewards(
+        "ubiquity-os",
+        "conversation-rewards",
+        "main",
+        "fork/repo",
+        [review(1, "APPROVED", "", "c1")],
+        100
+      )) ?? [];
+
+    expect(reviews.map((r) => r.reviewId)).toEqual([1]);
   });
 });
