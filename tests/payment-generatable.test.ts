@@ -118,6 +118,7 @@ jest.mock("@supabase/supabase-js", () => {
             })),
           })),
         })),
+        upsert: jest.fn(async () => ({ error: null })),
         select: jest.fn(() => createEqChain()),
       })),
     })),

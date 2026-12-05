@@ -313,6 +313,67 @@ export type Database = {
           },
         ];
       };
+      distribution_history: {
+        Row: {
+          amount: number;
+          beneficiary_id: number;
+          created: string;
+          id: number;
+          location_id: number;
+          network_id: number;
+          nonce: string;
+          payout_mode: string;
+          token_id: number;
+          transaction: string | null;
+        };
+        Insert: {
+          amount: number;
+          beneficiary_id: number;
+          created?: string;
+          id?: number;
+          location_id: number;
+          network_id: number;
+          nonce: string;
+          payout_mode: string;
+          token_id: number;
+          transaction?: string | null;
+        };
+        Update: {
+          amount?: number;
+          beneficiary_id?: number;
+          created?: string;
+          id?: number;
+          location_id?: number;
+          network_id?: number;
+          nonce?: string;
+          payout_mode?: string;
+          token_id?: number;
+          transaction?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "distribution_history_location_id_fkey";
+            columns: ["location_id"];
+            isOneToOne: false;
+            referencedRelation: "locations";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "distribution_history_beneficiary_id_fkey";
+            columns: ["beneficiary_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "distribution_history_token_id_fkey";
+            columns: ["token_id"];
+            isOneToOne: false;
+            referencedRelation: "tokens";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       partners: {
         Row: {
           created: string;
