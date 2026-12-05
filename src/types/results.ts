@@ -24,6 +24,15 @@ export interface Result {
     permitUrl?: string;
     explorerUrl?: string;
     payoutMode?: PayoutMode;
+    /**
+     * Amount already granted for this issue before the current evaluation.
+     * Present when a differential payout was calculated.
+     */
+    previousTotal?: number;
+    /**
+     * Amount actually paid in the current differential round.
+     */
+    paidAmount?: number;
     permitSaveErrors?: PermitSaveError[];
     userId: number;
     walletAddress?: string | null;

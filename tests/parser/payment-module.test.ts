@@ -3,6 +3,7 @@ import { drop } from "@mswjs/data";
 import { PermitReward, TokenType } from "@ubiquity-os/permit-generation";
 import { customOctokit as Octokit } from "@ubiquity-os/plugin-sdk/octokit";
 import { Logs } from "@ubiquity-os/ubiquity-os-logger";
+import Decimal from "decimal.js";
 import { parseUnits } from "ethers/lib/utils";
 import { CommentKind } from "../../src/configuration/comment-types";
 import { IssueActivity } from "../../src/issue-activity";
@@ -355,6 +356,214 @@ describe("payment-module.ts", () => {
     });
   });
 
+  describe("_getPreviousDistributions()", () => {
+    type PreviousDistributionsArgs = {
+      locationId: number;
+      tokenId: number;
+      networkId: number;
+      tokenAddress: string;
+      legacyMode: "permit" | "transfer" | null;
+    };
+
+    function makeQuery(result: { data: unknown; error: unknown }) {
+      const query = {
+        select: jest.fn(() => query),
+        eq: jest.fn(() => query),
+        in: jest.fn(() => query),
+        then: (resolve: (value: typeof result) => void) => resolve(result),
+      };
+      return query;
+    }
+
+    function createPaymentModule(responses: Record<string, { data: unknown; error: unknown }>) {
+      const paymentModule = new PaymentModule(ctx);
+      const supabaseMock = {
+        from: jest.fn((table: string) => makeQuery(responses[table] ?? { data: [], error: null })),
+      };
+      (paymentModule as unknown as { _supabase: typeof supabaseMock })._supabase = supabaseMock;
+      return paymentModule;
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it("sums recorded history and de-duplicates matching legacy permits", async () => {
+      const paymentModule = createPaymentModule({
+        distribution_history: {
+          data: [
+            { beneficiary_id: 1, amount: "50", nonce: "10" },
+            { beneficiary_id: 1, amount: "25", nonce: "11" },
+          ],
+          error: null,
+        },
+        permits: {
+          data: [
+            { beneficiary_id: 1, amount: "50", nonce: "10" },
+            { beneficiary_id: 2, amount: "5", nonce: "12" },
+          ],
+          error: null,
+        },
+      });
+
+      const previous = await (
+        paymentModule as unknown as {
+          _getPreviousDistributions: (args: PreviousDistributionsArgs) => Promise<Map<number, Decimal>>;
+        }
+      )._getPreviousDistributions({
+        locationId: 1,
+        tokenId: 2,
+        networkId: 3,
+        tokenAddress: "0xtoken",
+        legacyMode: "transfer",
+      });
+
+      expect(previous.get(1)?.toNumber()).toEqual(75);
+      expect(previous.get(2)?.toNumber()).toEqual(5);
+    });
+
+    it("normalizes legacy permit amounts from token units to human readable amounts", async () => {
+      const paymentModule = createPaymentModule({
+        distribution_history: { data: [], error: null },
+        permits: {
+          data: [{ beneficiary_id: 1, amount: parseUnits("12.5", 18).toString(), nonce: "10" }],
+          error: null,
+        },
+      });
+
+      const previous = await (
+        paymentModule as unknown as {
+          _getPreviousDistributions: (args: PreviousDistributionsArgs) => Promise<Map<number, Decimal>>;
+        }
+      )._getPreviousDistributions({
+        locationId: 1,
+        tokenId: 2,
+        networkId: 3,
+        tokenAddress: "0xtoken",
+        legacyMode: "permit",
+      });
+
+      expect(previous.get(1)?.toNumber()).toEqual(12.5);
+    });
+
+    it("continues with legacy permits when the history query fails", async () => {
+      const paymentModule = createPaymentModule({
+        distribution_history: { data: null, error: { message: "missing table" } },
+        permits: { data: [{ beneficiary_id: 1, amount: "8", nonce: "10" }], error: null },
+      });
+
+      const previous = await (
+        paymentModule as unknown as {
+          _getPreviousDistributions: (args: PreviousDistributionsArgs) => Promise<Map<number, Decimal>>;
+        }
+      )._getPreviousDistributions({
+        locationId: 1,
+        tokenId: 2,
+        networkId: 3,
+        tokenAddress: "0xtoken",
+        legacyMode: "transfer",
+      });
+
+      expect(previous.get(1)?.toNumber()).toEqual(8);
+    });
+  });
+
+  describe("_processTokenRewardGroup() differential payouts", () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it("pays only the positive difference while keeping the full totals in the result", async () => {
+      type Beneficiary = { username: string; address: string; amount: number };
+      type PaymentModuleInternals = {
+        _parsePrivateKey: (value: string) => Promise<unknown>;
+        _isPrivateKeyAllowed: (...args: unknown[]) => Promise<[boolean, string]>;
+        _addWalletAddressesToResult: (result: Result) => Promise<void>;
+        _getOrCreateToken: (address: string, network: number) => Promise<number>;
+        _getPreviousDistributions: (args: unknown) => Promise<Map<number, Decimal>>;
+        _tryDirectTransfer: (
+          result: Result,
+          ...args: unknown[]
+        ) => Promise<{ beneficiaries: Beneficiary[]; nonce: string }>;
+        _recordDistributionHistory: (...args: unknown[]) => Promise<void>;
+        _processTokenRewardGroup: (
+          data: Readonly<IssueActivity>,
+          result: Result,
+          config: RewardSettings,
+          payoutMode: "transfer" | "permit"
+        ) => Promise<void>;
+      };
+
+      const originalPayload = ctx.payload as unknown as { issue: Record<string, unknown> };
+      const paymentContext = {
+        ...ctx,
+        payload: {
+          ...(ctx.payload as unknown as Record<string, unknown>),
+          issue: {
+            ...originalPayload.issue,
+            node_id: "I_node",
+          },
+        },
+        adapters: {
+          supabase: {
+            location: { getOrCreateIssueLocation: jest.fn<() => Promise<number>>().mockResolvedValue(5) },
+            wallet: { getWalletByUserId: jest.fn<() => Promise<string>>().mockResolvedValue("0xAddress") },
+          },
+        },
+      } as unknown as ContextPlugin;
+      const paymentModule = new PaymentModule(paymentContext);
+      const internals = paymentModule as unknown as PaymentModuleInternals;
+      const rewardSettings = {
+        evmNetworkId: 100,
+        evmPrivateEncrypted: "encrypted",
+        erc20RewardToken: WXDAI_ADDRESS,
+      } as RewardSettings;
+
+      jest.spyOn(internals, "_parsePrivateKey").mockResolvedValue({ privateKey: "0xkey" });
+      jest.spyOn(internals, "_isPrivateKeyAllowed").mockResolvedValue([true, "0xkey"]);
+      jest.spyOn(internals, "_addWalletAddressesToResult").mockResolvedValue(undefined);
+      jest.spyOn(internals, "_getOrCreateToken").mockResolvedValue(3);
+      jest.spyOn(internals, "_getPreviousDistributions").mockResolvedValue(
+        new Map([
+          [1, new Decimal(100)],
+          [2, new Decimal(50)],
+        ])
+      );
+      const transferSpy = jest.spyOn(internals, "_tryDirectTransfer").mockImplementation(async (paymentResult) => {
+        for (const reward of Object.values(paymentResult)) {
+          reward.payoutMode = "transfer";
+        }
+        return {
+          beneficiaries: [{ username: "increased", address: "0xAddress", amount: 50 }],
+          nonce: "nonce",
+        };
+      });
+      const historySpy = jest.spyOn(internals, "_recordDistributionHistory").mockResolvedValue(undefined);
+
+      const result: Result = {
+        increased: { total: 150, userId: 1, walletAddress: "0xAddress" } as Result[string],
+        unchanged: { total: 50, userId: 2, walletAddress: "0xAddress" } as Result[string],
+      };
+
+      await internals._processTokenRewardGroup({} as Readonly<IssueActivity>, result, rewardSettings, "transfer");
+
+      const paidResult = transferSpy.mock.calls[0][0];
+      expect(Object.keys(paidResult)).toEqual(["increased"]);
+      expect(paidResult.increased.total).toEqual(50);
+      expect(result.increased.total).toEqual(150);
+      expect(result.increased.paidAmount).toEqual(50);
+      expect(result.unchanged.paidAmount).toEqual(0);
+      expect(historySpy).toHaveBeenCalledWith(
+        [{ beneficiaryId: 1, amount: 50, nonce: "nonce" }],
+        { issueUrl: "https://github.com/ubiquity-os/comment-incentives/issues/22", issueId: 22 },
+        5,
+        3,
+        100,
+        "transfer"
+      );
+    });
+  });
+
   describe("_automaticTransferMode", () => {
     beforeEach(() => {
       ctx.env.PERMIT_FEE_RATE = EMPTY_STRING;
@@ -456,6 +665,54 @@ describe("payment-module.ts", () => {
         comments: [{ body: NO_MARKER_BODY, user: { type: "Bot" } }],
       } as unknown as IssueActivity);
       expect(payoutMode).toEqual("transfer");
+    });
+
+    it("Should allow another payout when the issue was reopened after a direct transfer", async () => {
+      ctx.config.incentives.payment = { automaticTransferMode: true };
+      let paymentModule = new PaymentModule(ctx);
+
+      let payoutMode = await paymentModule._getPayoutMode({
+        comments: [
+          {
+            body: `...${PAYOUT_MODE_TRANSFER}....`,
+            user: { type: "Bot" },
+            created_at: "2024-01-01T00:00:00.000Z",
+          },
+        ],
+        events: [{ event: "reopened", created_at: "2024-02-01T00:00:00.000Z" }],
+      } as unknown as IssueActivity);
+      expect(payoutMode).toEqual("transfer");
+
+      ctx.config.incentives.payment = { automaticTransferMode: false };
+      paymentModule = new PaymentModule(ctx);
+      payoutMode = await paymentModule._getPayoutMode({
+        comments: [
+          {
+            body: `...${PAYOUT_MODE_TRANSFER}....`,
+            user: { type: "Bot" },
+            created_at: "2024-01-01T00:00:00.000Z",
+          },
+        ],
+        events: [{ event: "reopened", created_at: "2024-02-01T00:00:00.000Z" }],
+      } as unknown as IssueActivity);
+      expect(payoutMode).toEqual("permit");
+    });
+
+    it("Should keep returning null when the issue was reopened before the direct transfer", async () => {
+      ctx.config.incentives.payment = { automaticTransferMode: true };
+      const paymentModule = new PaymentModule(ctx);
+
+      const payoutMode = await paymentModule._getPayoutMode({
+        comments: [
+          {
+            body: `...${PAYOUT_MODE_TRANSFER}....`,
+            user: { type: "Bot" },
+            created_at: "2024-02-01T00:00:00.000Z",
+          },
+        ],
+        events: [{ event: "reopened", created_at: "2024-01-01T00:00:00.000Z" }],
+      } as unknown as IssueActivity);
+      expect(payoutMode).toEqual(null);
     });
   });
 

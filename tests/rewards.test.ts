@@ -39,27 +39,30 @@ jest.mock("@actions/github", () => ({
   },
 }));
 
+function createSelectChain() {
+  const chain: {
+    eq: jest.Mock;
+    in: jest.Mock;
+    single: jest.Mock;
+    maybeSingle: jest.Mock;
+    then: (resolve: (value: { data: unknown[]; error: null }) => unknown) => unknown;
+  } = {
+    eq: jest.fn(() => chain),
+    in: jest.fn(() => chain),
+    single: jest.fn(() => ({ data: { id: 1 } })),
+    maybeSingle: jest.fn(() => ({ data: null, error: null })),
+    then: (resolve) => resolve({ data: [], error: null }),
+  };
+  return chain;
+}
+
 jest.mock("@supabase/supabase-js", () => {
   return {
     createClient: jest.fn(() => ({
       from: jest.fn(() => ({
         insert: jest.fn(() => ({})),
-        select: jest.fn(() => ({
-          eq: jest.fn(() => ({
-            single: jest.fn(() => ({
-              data: {
-                id: 1,
-              },
-            })),
-            eq: jest.fn(() => ({
-              single: jest.fn(() => ({
-                data: {
-                  id: 1,
-                },
-              })),
-            })),
-          })),
-        })),
+        upsert: jest.fn(async () => ({ error: null })),
+        select: jest.fn(() => createSelectChain()),
       })),
       rpc: jest.fn(() => ({ error: null })),
     })),

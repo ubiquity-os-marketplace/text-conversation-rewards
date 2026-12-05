@@ -508,11 +508,15 @@ export class GithubCommentModule extends BaseModule {
   }
 
   async _createRewardLink(result: Result[0], tokenSymbol: string) {
+    const amount =
+      result.paidAmount !== undefined && result.paidAmount !== result.total
+        ? `${result.paidAmount} of ${result.total}`
+        : `${result.total}`;
     if (result.permitUrl || result.explorerUrl) {
-      return `<a href="${result.permitUrl || result.explorerUrl}" target="_blank" rel="noopener">[ ${result.total} ${tokenSymbol} ]</a>`;
+      return `<a href="${result.permitUrl || result.explorerUrl}" target="_blank" rel="noopener">[ ${amount} ${tokenSymbol} ]</a>`;
     }
     const isRewardClaimed = await this.isRewardClaimed(result);
-    return `[ ${result.total} ${tokenSymbol} ]${isRewardClaimed ? " ☑️" : ""}`;
+    return `[ ${amount} ${tokenSymbol} ]${isRewardClaimed ? " ☑️" : ""}`;
   }
 
   _createPermitSaveWarningLabel(result: Result[0]) {

@@ -21,6 +21,14 @@ import { BigNumber, ethers, utils } from "ethers";
 import type { Database } from "../adapters/supabase/types/database";
 import { PaymentConfiguration, paymentConfigurationType } from "../configuration/payment-configuration";
 import { isAdmin, isCollaborative } from "../helpers/checkers";
+import {
+  calculateRewardDifferences,
+  DistributionAmountRow,
+  hasPositiveDifference,
+  mergePreviousAmounts,
+  RewardDifference,
+  sumAmountsByBeneficiary,
+} from "../helpers/differential-rewards";
 import { getUserRewardRole } from "../helpers/permissions";
 import { isGlobalRewardSettings, resolveRewardSettingsForRole, rewardConfigKey } from "../helpers/reward-settings";
 import {
@@ -243,6 +251,22 @@ export class PaymentModule extends BaseModule {
 
     await this._addWalletAddressesToResult(result);
 
+    const issueRef = { issueUrl: payload.issueUrl, issueId };
+    const locationId = await this.context.adapters.supabase.location.getOrCreateIssueLocation(issueRef);
+    const tokenId = await this._getOrCreateToken(config.erc20RewardToken, config.evmNetworkId);
+    const preparation = await this._prepareDifferentialPayment(
+      data,
+      result,
+      config,
+      issueRef,
+      locationId,
+      tokenId
+    );
+    if (!preparation) {
+      return;
+    }
+    const { paymentResult, isDifferential, roundSeed, paymentNonce } = preparation;
+
     const env = this.context.env;
     const eventName = context.eventName as SupportedEvents;
     const octokit = this.context.octokit as unknown as Context["octokit"];
@@ -253,7 +277,27 @@ export class PaymentModule extends BaseModule {
     let directTransferError;
     if (payoutMode === "transfer") {
       try {
-        await this._tryDirectTransfer(result, config, networkExplorer, issueId, payload.issueUrl, privateKey);
+        const directTransfer = await this._tryDirectTransfer(
+          paymentResult,
+          config,
+          networkExplorer,
+          issueId,
+          payload.issueUrl,
+          privateKey,
+          paymentNonce
+        );
+        await this._recordDistributionHistory(
+          directTransfer.beneficiaries.map((beneficiary) => ({
+            beneficiaryId: paymentResult[beneficiary.username].userId,
+            amount: paymentResult[beneficiary.username].total,
+            nonce: directTransfer.nonce,
+          })),
+          issueRef,
+          locationId,
+          tokenId,
+          config.evmNetworkId,
+          "transfer"
+        );
       } catch (e) {
         this.context.logger.warn(`Failed to auto transfer rewards via batch permit transfer`, { e });
         directTransferError = e;
@@ -262,7 +306,12 @@ export class PaymentModule extends BaseModule {
 
     if (payoutMode === "permit" || directTransferError) {
       this.context.logger.info("Transitioning to permit generation.");
-      for (const [username, reward] of Object.entries(result)) {
+      const permitNodeId = this._getPermitNodeId(issue.node_id, roundSeed, isDifferential);
+      const permitPayload = {
+        ...payload,
+        issue: { ...payload.issue, node_id: permitNodeId },
+      } as typeof payload;
+      for (const [username, reward] of Object.entries(paymentResult)) {
         this.context.logger.debug(`Updating result for user ${username}`);
         const configPayload: Context["config"] = {
           evmNetworkId: payload.evmNetworkId,
@@ -284,14 +333,14 @@ export class PaymentModule extends BaseModule {
               env,
               eventName,
               logger: permitLogger,
-              payload,
+              payload: permitPayload,
               adapters: createAdapters(this._supabase, {
                 env,
                 eventName,
                 octokit,
                 config: configPayload,
                 logger: permitLogger,
-                payload,
+                payload: permitPayload,
                 adapters,
               }),
               octokit,
@@ -304,12 +353,24 @@ export class PaymentModule extends BaseModule {
           continue;
         }
 
-        result[username].permitUrl = `https://pay.ubq.fi?claim=${encodePermits(permits)}`;
-        result[username].payoutMode = "permit";
-        await this._savePermitsToDatabase(result[username], { issueUrl: payload.issueUrl, issueId }, permits);
+        paymentResult[username].permitUrl = `https://pay.ubq.fi?claim=${encodePermits(permits)}`;
+        paymentResult[username].payoutMode = "permit";
+        await this._savePermitsToDatabase(paymentResult[username], issueRef, permits);
+        const permitNonce = permits[0]?.nonce;
+        if (permitNonce !== undefined) {
+          await this._recordDistributionHistory(
+            [{ beneficiaryId: reward.userId, amount: reward.total, nonce: String(permitNonce) }],
+            issueRef,
+            locationId,
+            tokenId,
+            config.evmNetworkId,
+            "permit"
+          );
+        }
       }
     }
 
+    this._mergePaymentResult(result, paymentResult, isDifferential);
     this._removeTreasuryItem(result);
   }
 
@@ -319,14 +380,15 @@ export class PaymentModule extends BaseModule {
     networkExplorer: string,
     issueId: number,
     issueUrl: string,
-    privateKey: string
-  ): Promise<void> {
+    privateKey: string,
+    nonceOverride?: string
+  ): Promise<{ beneficiaries: Beneficiary[]; nonce: string }> {
     const beneficiaries = await this._getBeneficiaries(result);
     if (beneficiaries.length === 0) {
       throw this.context.logger.warn("Beneficiary list is empty, skipping the direct transfer of rewards...");
     }
 
-    const nonce = utils.keccak256(utils.toUtf8Bytes(issueId.toString()));
+    const nonce = nonceOverride ?? utils.keccak256(utils.toUtf8Bytes(issueId.toString()));
     const directTransferInfo = await this._getDirectTransferInfo(beneficiaries, config, privateKey, nonce);
     this.context.logger.info("Funding wallet has sufficient funds to directly transfer the rewards.");
     const [tx, permits] = await this._transferReward(directTransferInfo);
@@ -338,6 +400,8 @@ export class PaymentModule extends BaseModule {
         await this._savePermitsToDatabase(result[beneficiary.username], { issueUrl, issueId }, [permits[idx]]);
       })
     );
+
+    return { beneficiaries, nonce };
   }
 
   private _removeTreasuryItem(result: Result) {
@@ -347,18 +411,320 @@ export class PaymentModule extends BaseModule {
   }
 
   /* This method returns the transfer mode based on the following conditions:
-   - null: Indicates that the payout was previously transferred directly, meaning no further payout is required.
+   - null: Indicates that the payout was previously transferred directly and the issue was not reopened, meaning no further payout is required.
    - Permit: Applies if autoTransferMode is set to false or if rewards were previously generated using the permit method.
-   - Transfer: Applies if autoTransferMode is set to true and no previous payout method has been used for the rewards.
+   - Transfer: Applies if autoTransferMode is set to true and no previous payout method has been used, or when a reopened issue is paid differentially.
   */
   async _getPayoutMode(data: Readonly<IssueActivity>): Promise<PayoutMode | null> {
-    for (const comment of data.comments) {
-      if (comment.body && comment.user?.type === "Bot") {
-        if (/"payoutMode":\s*"transfer"/.exec(comment.body)) return null;
-        else if (/"payoutMode":\s*"permit"/.exec(comment.body)) return "permit";
+    const latestMarker = this._getLatestPayoutMarker(data);
+    if (!latestMarker) {
+      return this._autoTransferMode ? "transfer" : "permit";
+    }
+
+    if (latestMarker.mode === "permit") {
+      return "permit";
+    }
+
+    if (this._wasReopenedAfter(data, latestMarker.timestamp)) {
+      return this._autoTransferMode ? "transfer" : "permit";
+    }
+
+    return null;
+  }
+
+  private _getLatestPayoutMarker(data: Readonly<IssueActivity>): { mode: PayoutMode; timestamp: number | null } | null {
+    let latest: { mode: PayoutMode; timestamp: number | null } | null = null;
+    for (const comment of data.comments ?? []) {
+      const mode = this._getPayoutModeFromComment(comment);
+      if (!mode) {
+        continue;
+      }
+      latest = this._pickLatestPayoutMarker(latest, { mode, timestamp: this._getCommentTimestamp(comment) });
+    }
+    return latest;
+  }
+
+  private _getPayoutModeFromComment(comment: IssueActivity["comments"][number]): PayoutMode | null {
+    if (!comment.body || comment.user?.type !== "Bot") {
+      return null;
+    }
+    if (/"payoutMode":\s*"transfer"/.test(comment.body)) {
+      return "transfer";
+    }
+    if (/"payoutMode":\s*"permit"/.test(comment.body)) {
+      return "permit";
+    }
+    return null;
+  }
+
+  private _getCommentTimestamp(comment: IssueActivity["comments"][number]): number | null {
+    if (!("created_at" in comment) || !comment.created_at) {
+      return null;
+    }
+    const timestamp = new Date(comment.created_at).getTime();
+    return Number.isFinite(timestamp) ? timestamp : null;
+  }
+
+  private _pickLatestPayoutMarker(
+    latest: { mode: PayoutMode; timestamp: number | null } | null,
+    candidate: { mode: PayoutMode; timestamp: number | null }
+  ) {
+    if (!latest) {
+      return candidate;
+    }
+    if (candidate.timestamp === null) {
+      return latest;
+    }
+    if (latest.timestamp === null || candidate.timestamp >= latest.timestamp) {
+      return candidate;
+    }
+    return latest;
+  }
+
+  private _wasReopenedAfter(data: Readonly<IssueActivity>, timestamp: number | null): boolean {
+    const lastReopenedAt = this._getLastReopenedAt(data);
+    if (lastReopenedAt === null) {
+      return false;
+    }
+    return timestamp === null || lastReopenedAt > timestamp;
+  }
+
+  private _getLastReopenedAt(data: Readonly<IssueActivity>): number | null {
+    let lastReopenedAt: number | null = null;
+    for (const event of data.events ?? []) {
+      if (event.event !== "reopened" || !("created_at" in event) || !event.created_at) {
+        continue;
+      }
+      const timestamp = new Date(event.created_at).getTime();
+      if (Number.isFinite(timestamp) && (lastReopenedAt === null || timestamp > lastReopenedAt)) {
+        lastReopenedAt = timestamp;
       }
     }
-    return this._autoTransferMode ? "transfer" : "permit";
+    return lastReopenedAt;
+  }
+
+  private async _prepareDifferentialPayment(
+    data: Readonly<IssueActivity>,
+    result: Result,
+    config: RewardSettings,
+    issueRef: { issueId: number; issueUrl: string },
+    locationId: number,
+    tokenId: number
+  ): Promise<{
+    paymentResult: Result;
+    isDifferential: boolean;
+    roundSeed: string;
+    paymentNonce?: string;
+  } | null> {
+    const legacyMode = this._getLatestPayoutMarker(data)?.mode ?? null;
+    const previousByUserId = await this._getPreviousDistributions({
+      locationId,
+      tokenId,
+      networkId: config.evmNetworkId,
+      tokenAddress: config.erc20RewardToken,
+      legacyMode,
+    });
+    const { differentialResult, differences } = calculateRewardDifferences(result, previousByUserId);
+    this._logRewardDifferences(differences);
+
+    const isDifferential = previousByUserId.size > 0;
+    if (isDifferential && !hasPositiveDifference(differences)) {
+      this.context.logger.info("No positive reward differences found, skipping payout.");
+      this._removeTreasuryItem(result);
+      return null;
+    }
+
+    this._markPreviousTotals(result, differences, isDifferential);
+    const roundSeed = this._buildRoundSeed(issueRef.issueId, result, previousByUserId);
+    return {
+      paymentResult: isDifferential ? differentialResult : result,
+      isDifferential,
+      roundSeed,
+      paymentNonce: isDifferential ? utils.keccak256(utils.toUtf8Bytes(roundSeed)) : undefined,
+    };
+  }
+
+  private _getPermitNodeId(issueNodeId: string, roundSeed: string, isDifferential: boolean) {
+    if (!isDifferential) {
+      return issueNodeId;
+    }
+    return `${issueNodeId}-${utils.keccak256(utils.toUtf8Bytes(roundSeed)).slice(2, 18)}`;
+  }
+
+  private async _getPreviousDistributions({
+    locationId,
+    tokenId,
+    networkId,
+    tokenAddress,
+    legacyMode,
+  }: {
+    locationId: number;
+    tokenId: number;
+    networkId: number;
+    tokenAddress: string;
+    legacyMode: PayoutMode | null;
+  }): Promise<Map<number, Decimal>> {
+    const [historyResponse, permitsResponse] = await Promise.all([
+      this._supabase
+        .from("distribution_history")
+        .select("beneficiary_id, amount, nonce")
+        .eq("location_id", locationId)
+        .eq("token_id", tokenId)
+        .eq("network_id", networkId),
+      this._supabase
+        .from("permits")
+        .select("beneficiary_id, amount, nonce")
+        .eq("location_id", locationId)
+        .eq("token_id", tokenId)
+        .eq("network_id", networkId),
+    ]);
+
+    if (historyResponse.error) {
+      this.context.logger.warn("Failed to load distribution history, continuing with legacy permit records.", {
+        err: historyResponse.error,
+      });
+    }
+    if (permitsResponse.error) {
+      this.context.logger.warn("Failed to load legacy permit records.", { err: permitsResponse.error });
+    }
+
+    const historyRows = (historyResponse.data ?? []) as DistributionAmountRow[];
+    const historyNonces = new Set(historyRows.map((row) => `${row.beneficiary_id}:${row.nonce ?? ""}`));
+    const legacyRows = ((permitsResponse.data ?? []) as DistributionAmountRow[]).filter(
+      (row) => !historyNonces.has(`${row.beneficiary_id}:${row.nonce ?? ""}`)
+    );
+
+    const historyTotals = sumAmountsByBeneficiary(historyRows);
+    const legacyTotals = await this._normalizeLegacyAmounts(
+      sumAmountsByBeneficiary(legacyRows),
+      legacyMode,
+      tokenAddress,
+      networkId
+    );
+
+    return mergePreviousAmounts(historyTotals, legacyTotals);
+  }
+
+  private async _normalizeLegacyAmounts(
+    totals: Map<number, Decimal>,
+    legacyMode: PayoutMode | null,
+    tokenAddress: string,
+    networkId: number
+  ): Promise<Map<number, Decimal>> {
+    if (legacyMode !== "permit" || totals.size === 0) {
+      return totals;
+    }
+
+    // Permit rows store raw token units while transfer rows store human readable
+    // amounts. New distributions are recorded in `distribution_history` in human
+    // units, so this normalization is only a best-effort fallback for issues that
+    // were paid before the history table existed.
+    let decimals = 18;
+    try {
+      const tokenContract = await getContract(networkId, tokenAddress, ERC20_ABI);
+      decimals = Number(await new Erc20Wrapper(tokenContract).getDecimals());
+    } catch (e) {
+      this.context.logger.warn("Failed to read token decimals for legacy permit history, assuming 18.", {
+        e,
+        tokenAddress,
+        networkId,
+      });
+    }
+
+    const divisor = new Decimal(10).pow(decimals);
+    const normalized = new Map<number, Decimal>();
+    for (const [beneficiaryId, amount] of totals) {
+      normalized.set(beneficiaryId, amount.div(divisor));
+    }
+    return normalized;
+  }
+
+  private async _recordDistributionHistory(
+    entries: { beneficiaryId: number; amount: number; nonce: string }[],
+    issue: { issueId: number; issueUrl: string },
+    locationId: number,
+    tokenId: number,
+    networkId: number,
+    payoutMode: PayoutMode
+  ) {
+    const rows = entries.filter((entry) => entry.amount > 0 && entry.nonce);
+    if (!rows.length) {
+      return;
+    }
+
+    const insertData: Database["public"]["Tables"]["distribution_history"]["Insert"][] = rows.map((entry) => ({
+      location_id: locationId,
+      beneficiary_id: entry.beneficiaryId,
+      token_id: tokenId,
+      network_id: networkId,
+      amount: entry.amount,
+      payout_mode: payoutMode,
+      nonce: entry.nonce,
+    }));
+
+    const { error } = await this._supabase.from("distribution_history").upsert(insertData, {
+      onConflict: "location_id,beneficiary_id,token_id,network_id,nonce",
+      ignoreDuplicates: true,
+    });
+    if (error) {
+      this.context.logger.error("Failed to record distribution history", { err: error, issue, payoutMode });
+    }
+  }
+
+  private _buildRoundSeed(issueId: number, result: Result, previousByUserId: ReadonlyMap<number, Decimal>) {
+    const current = Object.entries(result)
+      .map(([username, reward]) => `${username}:${reward.userId}:${new Decimal(reward.total).toFixed()}`)
+      .sort((a, b) => a.localeCompare(b))
+      .join("|");
+    const previous = Array.from(previousByUserId.entries())
+      .map(([userId, amount]) => `${userId}:${amount.toFixed()}`)
+      .sort((a, b) => a.localeCompare(b))
+      .join("|");
+    return `${issueId}:${previous}:${current}`;
+  }
+
+  private _markPreviousTotals(result: Result, differences: RewardDifference[], isDifferential: boolean) {
+    for (const difference of differences) {
+      const reward = result[difference.username];
+      if (!reward) {
+        continue;
+      }
+      if (difference.previous > 0) {
+        reward.previousTotal = difference.previous;
+      }
+      if (isDifferential) {
+        reward.paidAmount = 0;
+      }
+    }
+  }
+
+  private _logRewardDifferences(differences: RewardDifference[]) {
+    for (const difference of differences) {
+      this.context.logger.info(`Reward comparison for ${difference.username}`, {
+        userId: difference.userId,
+        previous: difference.previous,
+        current: difference.current,
+        difference: difference.difference,
+      });
+    }
+  }
+
+  private _mergePaymentResult(result: Result, paymentResult: Result, markPaidAmount: boolean) {
+    for (const [username, payment] of Object.entries(paymentResult)) {
+      const reward = result[username];
+      if (!reward) {
+        continue;
+      }
+      reward.permitUrl = payment.permitUrl;
+      reward.explorerUrl = payment.explorerUrl;
+      reward.payoutMode = payment.payoutMode;
+      if (payment.permitSaveErrors?.length) {
+        reward.permitSaveErrors = payment.permitSaveErrors;
+      }
+      if (markPaidAmount && payment.payoutMode) {
+        reward.paidAmount = payment.total;
+      }
+    }
   }
 
   _getNetworkExplorer(networkId: number): string {
