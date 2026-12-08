@@ -33,6 +33,12 @@ import {
   Permit2Wrapper,
   TransferRequest,
 } from "../helpers/web3";
+import {
+  calculateDifferentialRewards,
+  DifferentialReward,
+  PreviousDistribution,
+  selectDifferentialResult,
+} from "../helpers/differential-rewards";
 import { IssueActivity } from "../issue-activity";
 import { parseGitHubUrl } from "../start";
 import { BaseModule } from "../types/module";
@@ -359,6 +365,35 @@ export class PaymentModule extends BaseModule {
       }
     }
     return this._autoTransferMode ? "transfer" : "permit";
+  }
+
+  /**
+   * Calculates the differential rewards owed when an issue is reopened and
+   * closed again: every beneficiary is compared against the previous
+   * distribution of the issue and only positive differences are payable.
+   * Beneficiaries whose earlier payment failed are owed their full new total.
+   * The comparison is logged in detail so the distribution leaves an audit
+   * trail, and the returned result only contains the payable differences,
+   * ready for the existing transfer / permit distribution paths.
+   */
+  _calculateDifferentialResult(
+    previousDistributions: PreviousDistribution[],
+    result: Result,
+    currentMode: PayoutMode
+  ): { differentials: DifferentialReward[]; payableResult: Result } {
+    const newRewards = Object.fromEntries(Object.entries(result).map(([username, reward]) => [username, reward.total]));
+    const differentials = calculateDifferentialRewards(previousDistributions, newRewards, currentMode);
+    for (const differential of differentials) {
+      this.context.logger.info("Differential reward calculated for reopened issue.", {
+        username: differential.username,
+        previousAmount: differential.previousAmount,
+        newTotal: differential.newTotal,
+        difference: differential.difference,
+        previousMode: differential.previousMode,
+        mode: differential.mode,
+      });
+    }
+    return { differentials, payableResult: selectDifferentialResult(result, differentials) };
   }
 
   _getNetworkExplorer(networkId: number): string {
