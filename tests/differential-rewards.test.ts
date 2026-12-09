@@ -44,7 +44,14 @@ describe("calculateDifferentialRewards", () => {
     const differentials = calculateDifferentialRewards(previous, { user1: 130 }, "transfer");
 
     expect(differentials).toEqual([
-      { username: "user1", previousAmount: 100, newTotal: 130, difference: 30, previousMode: "permit", mode: "transfer" },
+      {
+        username: "user1",
+        previousAmount: 100,
+        newTotal: 130,
+        difference: 30,
+        previousMode: "permit",
+        mode: "transfer",
+      },
     ]);
   });
 
@@ -97,7 +104,7 @@ describe("selectDifferentialResult", () => {
 
     const payable = selectDifferentialResult(result, differentials);
 
-    expect(Object.keys(payable).sort()).toEqual(["user1", "user3"]);
+    expect(Object.keys(payable).sort((a, b) => a.localeCompare(b))).toEqual(["user1", "user3"]);
     expect(payable["user1"].total).toBe(50);
     expect(payable["user1"].userId).toBe(1);
     expect(payable["user3"].total).toBe(25);
