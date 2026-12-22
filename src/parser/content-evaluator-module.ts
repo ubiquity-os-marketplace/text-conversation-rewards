@@ -622,8 +622,13 @@ export class ContentEvaluatorModule extends BaseModule {
       1. Read all comments carefully, considering their context and content.
       2. Identify every comment authored by ${username}. Their comment IDs are: ${targetCommentIds}.
       3. Assign a relevance score from 0 to 1 for each identified comment:
-        - 0: Not related (e.g., spam)
-        - 1: Highly relevant (e.g., solutions, bug reports)
+        - 0: Not relevant to the task at hand. Score low (0 - 0.2) comments that are:
+          - Spam or off-topic remarks
+          - Meta-conversation: comments about the conversation itself, the automation running it, or the reward/relevance-scoring system (e.g., praising how well the relevance scoring works, or suggesting the conversation be saved to improve the scoring prompt) — these are NOT about the issue's task and must never score high
+          - Social chatter such as greetings, thanks, praise, or acknowledgements that adds no concrete progress
+          - Bot-generated notices (e.g., contributor recommendations, assignment confirmations) and slash commands
+        - 0.5: Partially relevant: on topic but makes little concrete progress toward resolving the issue
+        - 1: Highly relevant (e.g., solutions, bug reports, concrete work toward resolving the issue)
       4. Consider:
         - Relation to the issue description
         - Connection to other comments
@@ -661,7 +666,7 @@ export class ContentEvaluatorModule extends BaseModule {
     Scoring rules (0.0 - 1.0 per comment):
     - 1.0: Strongly advances a fix/feature tied to one or more specifications, or significantly improves correctness, safety, performance, or maintainability in direct relation to the specs.
     - 0.5: Somewhat helpful or partially relevant; raises a valid concern or improvement but limited in scope/impact.
-    - 0.0: Not relevant, incorrect, or off-topic with respect to the specifications; noise.
+    - 0.0: Not relevant, incorrect, or off-topic with respect to the specifications; noise. This includes spam, greetings, pure social remarks, and meta-conversation about the review/reward process itself rather than the specifications.
 
     Additional notes:
     - Some comments are code-review entries and include a "diffHunk" representing the code context under review.
