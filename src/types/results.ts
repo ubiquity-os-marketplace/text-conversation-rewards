@@ -21,6 +21,7 @@ export interface Result {
       category?: "stale" | "standard";
     };
     feeRate?: number;
+    previouslyDistributed?: number;
     permitUrl?: string;
     explorerUrl?: string;
     payoutMode?: PayoutMode;

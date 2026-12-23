@@ -242,6 +242,7 @@ export class PaymentModule extends BaseModule {
     await this._applyFees(result, config.erc20RewardToken);
 
     await this._addWalletAddressesToResult(result);
+    await this._applyDifferentialRewards(result, { issueId, issueUrl: payload.issueUrl });
 
     const env = this.context.env;
     const eventName = context.eventName as SupportedEvents;
@@ -727,6 +728,73 @@ export class PaymentModule extends BaseModule {
     }
 
     return partnerId;
+  }
+
+  /**
+   * A reopened issue can be rewarded again. Every previous distribution (direct transfer or
+   * generated permit) is stored as a permit row for the issue location, so only the positive
+   * difference between the new reward and what was granted before is paid out.
+   */
+  private async _applyDifferentialRewards(result: Result, issue: { issueId: number; issueUrl: string }) {
+    const previouslyDistributed = await this._getPreviouslyDistributedAmounts(issue);
+    if (previouslyDistributed.size === 0) {
+      return;
+    }
+
+    for (const [username, reward] of Object.entries(result)) {
+      const alreadyGranted = previouslyDistributed.get(reward.userId);
+      if (!alreadyGranted || !alreadyGranted.gt(0)) continue;
+
+      const newReward = new Decimal(reward.total);
+      const difference = Decimal.max(newReward.minus(alreadyGranted), 0);
+      this.context.logger.info("Differential reward computation", {
+        username,
+        issueId: issue.issueId,
+        newReward: newReward.toString(),
+        previouslyDistributed: alreadyGranted.toString(),
+        toDistribute: difference.toString(),
+      });
+      if (!difference.gt(0)) {
+        // Skip beneficiaries with no increase: nothing new is owed to them.
+        delete result[username];
+        continue;
+      }
+      reward.previouslyDistributed = alreadyGranted.toNumber();
+      reward.total = difference.toNumber();
+    }
+  }
+
+  /**
+   * Sums the amounts already recorded in the permits table for this issue, per beneficiary.
+   * Returns an empty map when nothing was distributed before or the history is unreadable
+   * (in which case the full reward is paid, as before).
+   */
+  private async _getPreviouslyDistributedAmounts(issue: {
+    issueId: number;
+    issueUrl: string;
+  }): Promise<Map<number, Decimal>> {
+    const amounts = new Map<number, Decimal>();
+    try {
+      const locationId = await this.context.adapters.supabase.location.getOrCreateIssueLocation(issue);
+      const { data, error } = await this._supabase
+        .from("permits")
+        .select("amount, beneficiary_id")
+        .eq("location_id", locationId);
+      if (error) {
+        throw error;
+      }
+      for (const permit of data ?? []) {
+        if (!permit.beneficiary_id || permit.amount === null) continue;
+        const current = amounts.get(permit.beneficiary_id) ?? new Decimal(0);
+        amounts.set(permit.beneficiary_id, current.plus(permit.amount));
+      }
+    } catch (e) {
+      this.context.logger.warn("Could not read the previous distributions for this issue, paying the full reward.", {
+        err: e,
+      });
+      return new Map();
+    }
+    return amounts;
   }
 
   async _savePermitsToDatabase(
