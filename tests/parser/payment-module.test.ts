@@ -4,6 +4,7 @@ import { PermitReward, TokenType } from "@ubiquity-os/permit-generation";
 import { customOctokit as Octokit } from "@ubiquity-os/plugin-sdk/octokit";
 import { Logs } from "@ubiquity-os/ubiquity-os-logger";
 import { parseUnits } from "ethers/lib/utils";
+import Decimal from "decimal.js";
 import { CommentKind } from "../../src/configuration/comment-types";
 import { IssueActivity } from "../../src/issue-activity";
 import { ReviewIncentivizerModule } from "../../src/parser/review-incentivizer-module";
@@ -747,5 +748,47 @@ describe("payment-module.ts", () => {
       expect(logCallArgs[0]).toMatch(/.*Invalid private key format/);
       spyConsoleLog.mockReset();
     });
+  });
+});
+
+describe("Differential reward distribution", () => {
+  type DifferentialModule = {
+    context: { logger: Logs };
+    _applyDifferentialRewards: (result: Result, issue: { issueId: number; issueUrl: string }) => Promise<void>;
+    _getPreviouslyDistributedAmounts: (issue: { issueId: number; issueUrl: string }) => Promise<Map<number, Decimal>>;
+  };
+
+  function makeModule(): DifferentialModule {
+    const paymentModule = Object.create(PaymentModule.prototype) as DifferentialModule;
+    paymentModule.context = { logger: new Logs("debug") };
+    return paymentModule;
+  }
+
+  const issue = { issueId: 42, issueUrl: "https://example.test/issues/42" };
+
+  it("only distributes the positive difference against previously distributed amounts", async () => {
+    const paymentModule = makeModule();
+    jest.spyOn(paymentModule, "_getPreviouslyDistributedAmounts").mockResolvedValue(new Map([[1, new Decimal(100)]]));
+    const result = {
+      alice: { total: 150, userId: 1, walletAddress: "0x1" },
+      bob: { total: 50, userId: 2, walletAddress: "0x2" },
+    } as unknown as Result;
+
+    await paymentModule._applyDifferentialRewards(result, issue);
+
+    expect(result.alice.total).toBe(50);
+    expect(result.alice.previouslyDistributed).toBe(100);
+    expect(result.bob.total).toBe(50);
+    expect(result.bob.previouslyDistributed).toBeUndefined();
+  });
+
+  it("drops beneficiaries whose reward did not increase", async () => {
+    const paymentModule = makeModule();
+    jest.spyOn(paymentModule, "_getPreviouslyDistributedAmounts").mockResolvedValue(new Map([[1, new Decimal(200)]]));
+    const result = { alice: { total: 150, userId: 1, walletAddress: "0x1" } } as unknown as Result;
+
+    await paymentModule._applyDifferentialRewards(result, issue);
+
+    expect(result.alice).toBeUndefined();
   });
 });
