@@ -26,6 +26,13 @@ export function openAiType() {
           "Token count limit used when truncating prompt content before evaluation. If the content goes beyond the token limit, it will get truncated during evaluation.",
         examples: [124000],
       }),
+      model: Type.Optional(
+        Type.String({
+          description:
+            "OpenRouter model id (for example anthropic/claude-sonnet-4). When set, the model's context length and maximum completion tokens are read from the OpenRouter API and used to bound the prompt chunk size; tokenCountLimit stays the fallback when the lookup fails.",
+          examples: ["anthropic/claude-sonnet-4"],
+        })
+      ),
       maxRetries: Type.Number({
         default: 10,
         description: "Maximum number of retries to make",

@@ -42,6 +42,33 @@ describe("ContentEvaluatorConfiguration Validation", () => {
     expect(isValid).toBe(true);
   });
 
+  it("should pass validation when an OpenRouter model id is set", () => {
+    const validConfig: PartialContentEvaluatorConfiguration = {
+      openAi: {
+        maxRetries: 3,
+        tokenCountLimit: 100,
+        model: "anthropic/claude-sonnet-4",
+      },
+      originalAuthorWeight: 0.5,
+    };
+
+    const defaultedConfig = Value.Default(contentEvaluatorConfigurationType, validConfig);
+    const decodedConfig = Value.Decode(contentEvaluatorConfigurationType, defaultedConfig);
+    expect(Value.Check(contentEvaluatorConfigurationType, decodedConfig)).toBe(true);
+    expect(decodedConfig.openAi.model).toBe("anthropic/claude-sonnet-4");
+  });
+
+  it("should leave the OpenRouter model id unset when not provided", () => {
+    const config: PartialContentEvaluatorConfiguration = {
+      openAi: {},
+      originalAuthorWeight: 0.5,
+    };
+
+    const defaultedConfig = Value.Default(contentEvaluatorConfigurationType, config);
+    const decodedConfig = Value.Decode(contentEvaluatorConfigurationType, defaultedConfig);
+    expect(decodedConfig.openAi.model).toBeUndefined();
+  });
+
   it("should apply defaults when openAi is empty", () => {
     const config: PartialContentEvaluatorConfiguration = {
       openAi: {},

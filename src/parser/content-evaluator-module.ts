@@ -1,6 +1,7 @@
 import { TypeBoxError } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { callLlm } from "@ubiquity-os/plugin-sdk";
+import { getOpenRouterModelTokenLimits } from "@ubiquity-os/plugin-sdk/helpers";
 import { LogReturn } from "@ubiquity-os/ubiquity-os-logger";
 import Decimal from "decimal.js";
 import { encodingForModel } from "js-tiktoken";
@@ -38,6 +39,7 @@ export class ContentEvaluatorModule extends BaseModule {
   readonly _configuration: ContentEvaluatorConfiguration | null = this.context.config.incentives.contentEvaluator;
   private readonly _fixedRelevances: { [k: string]: number } = {};
   private _tokenLimit: number = 0;
+  private _maxCompletionTokens: number = Infinity;
   private readonly _originalAuthorWeight: number = 0.5;
   private _basePriority: number = 1;
 
@@ -76,10 +78,7 @@ export class ContentEvaluatorModule extends BaseModule {
   }
 
   async transform(data: Readonly<IssueActivity>, result: Result) {
-    if (!this._configuration?.openAi.tokenCountLimit) {
-      throw this.context.logger.fatal("Token count limit is missing, comments cannot be evaluated.");
-    }
-    this._tokenLimit = this._configuration.openAi.tokenCountLimit;
+    this._tokenLimit = await this._resolveTokenLimit();
     this.context.logger.info(`Using token limit: ${this._tokenLimit}`);
 
     const promises: Promise<GithubCommentScore[]>[] = [];
@@ -276,12 +275,47 @@ export class ContentEvaluatorModule extends BaseModule {
   }
 
   /**
+   * Resolves the token budget for one LLM call: the configured limit is the fallback, and when an
+   * OpenRouter model id is set, that model's context length and maximum completion tokens bound it.
+   */
+  async _resolveTokenLimit(): Promise<number> {
+    const configured = this._configuration?.openAi.tokenCountLimit;
+    if (!configured) {
+      throw this.context.logger.fatal("Token count limit is missing, comments cannot be evaluated.");
+    }
+    this._maxCompletionTokens = Infinity;
+    const modelId = this._configuration?.openAi.model;
+    if (!modelId) {
+      return configured;
+    }
+    try {
+      const limits = await getOpenRouterModelTokenLimits(modelId);
+      if (!limits) {
+        this.context.logger.warn("Unknown OpenRouter model, falling back to the configured token limit.", { modelId });
+        return configured;
+      }
+      this._maxCompletionTokens = limits.maxCompletionTokens;
+      this.context.logger.info("Fetched OpenRouter token limits.", { modelId, ...limits });
+      return Math.min(configured, limits.contextLength);
+    } catch (error) {
+      this.context.logger.warn(
+        "Could not fetch the OpenRouter token limits, falling back to the configured token limit.",
+        {
+          modelId,
+          err: error,
+        }
+      );
+      return configured;
+    }
+  }
+
+  /**
    * Will try to predict the maximum of tokens expected, to a maximum of totalTokenLimit.
    */
   _calculateMaxTokens(prompt: string, totalTokenLimit: number = 16384) {
     const tokenizer = encodingForModel("gpt-4o");
     const inputTokens = tokenizer.encode(prompt).length * 2; // Safety margin
-    return Math.min(inputTokens, totalTokenLimit);
+    return Math.min(inputTokens, totalTokenLimit, this._maxCompletionTokens);
   }
 
   _generateDummyResponse(comments: { id: number; comment: string }[]) {
