@@ -394,7 +394,7 @@ export class PaymentModule extends BaseModule {
     issueUrl: string
   ): Promise<Beneficiary[]> {
     this._addressByUserId.clear();
-    for (const [username, entry] of Object.entries(result)) {
+    for (const [, entry] of Object.entries(result)) {
       if (entry.userId && entry.walletAddress) {
         this._addressByUserId.set(entry.userId, entry.walletAddress);
       }
