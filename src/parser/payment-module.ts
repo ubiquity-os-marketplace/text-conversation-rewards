@@ -326,18 +326,98 @@ export class PaymentModule extends BaseModule {
       throw this.context.logger.warn("Beneficiary list is empty, skipping the direct transfer of rewards...");
     }
 
+    const differential = await this._applyDifferentialBeneficiaries(beneficiaries, result, issueUrl);
+    if (differential.length === 0) {
+      this.context.logger.info("No positive reward difference for reopened issue; skipping direct transfer.");
+      return;
+    }
+
     const nonce = utils.keccak256(utils.toUtf8Bytes(issueId.toString()));
-    const directTransferInfo = await this._getDirectTransferInfo(beneficiaries, config, privateKey, nonce);
+    const directTransferInfo = await this._getDirectTransferInfo(differential, config, privateKey, nonce);
     this.context.logger.info("Funding wallet has sufficient funds to directly transfer the rewards.");
     const [tx, permits] = await this._transferReward(directTransferInfo);
     this.context.logger.info("Rewards have been transferred.");
     await Promise.all(
-      beneficiaries.map(async (beneficiary, idx) => {
+      differential.map(async (beneficiary, idx) => {
         result[beneficiary.username].explorerUrl = `${networkExplorer}/tx/${tx.hash}`;
         result[beneficiary.username].payoutMode = "transfer";
         await this._savePermitsToDatabase(result[beneficiary.username], { issueUrl, issueId }, [permits[idx]]);
       })
     );
+  }
+
+  /**
+   * Rewards previously distributed for this issue, keyed by wallet address.
+   * Reads the permits table joined through the issue location so that a
+   * reopened issue can be paid only the difference of the new rewards.
+   */
+  private async _getPreviousDistributions(issueUrl: string): Promise<Map<string, Decimal>> {
+    const previous = new Map<string, Decimal>();
+    const { data: locations, error: locError } = await this._supabase
+      .from("locations")
+      .select("id")
+      .eq("node_url", issueUrl);
+    if (locError || !locations || locations.length === 0) {
+      return previous;
+    }
+    const locationIds = locations.map((location) => location.id);
+    const { data: permits, error: permitsError } = await this._supabase
+      .from("permits")
+      .select("amount, beneficiary_id")
+      .in("location_id", locationIds);
+    if (permitsError || !permits) {
+      this.context.logger.warn("Could not read previous distributions for differential reward calculation.", {
+        err: permitsError,
+      });
+      return previous;
+    }
+    for (const permit of permits) {
+      const address = this._addressByUserId.get(permit.beneficiary_id);
+      if (!address) {
+        continue;
+      }
+      previous.set(address, (previous.get(address) ?? new Decimal(0)).plus(new Decimal(permit.amount)));
+    }
+    return previous;
+  }
+
+  private _addressByUserId = new Map<number, string>();
+
+  /**
+   * Keeps only beneficiaries whose new reward exceeds what was already
+   * distributed for this issue, and remembers the userId -> address mapping
+   * used by _getPreviousDistributions.
+   */
+  private async _applyDifferentialBeneficiaries(
+    beneficiaries: Beneficiary[],
+    result: Result,
+    issueUrl: string
+  ): Promise<Beneficiary[]> {
+    this._addressByUserId.clear();
+    for (const [, entry] of Object.entries(result)) {
+      if (entry.userId && entry.walletAddress) {
+        this._addressByUserId.set(entry.userId, entry.walletAddress);
+      }
+    }
+    const previous = await this._getPreviousDistributions(issueUrl);
+    if (previous.size === 0) {
+      return beneficiaries;
+    }
+    const differential: Beneficiary[] = [];
+    for (const beneficiary of beneficiaries) {
+      const already = previous.get(beneficiary.address) ?? new Decimal(0);
+      const diff = new Decimal(beneficiary.amount).minus(already);
+      if (diff.gt(0)) {
+        this.context.logger.info("Differential reward for reopened issue.", {
+          username: beneficiary.username,
+          previous: already.toString(),
+          new: beneficiary.amount,
+          difference: diff.toString(),
+        });
+        differential.push({ ...beneficiary, amount: diff.toNumber() });
+      }
+    }
+    return differential;
   }
 
   private _removeTreasuryItem(result: Result) {
