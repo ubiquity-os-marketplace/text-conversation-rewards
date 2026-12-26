@@ -54,8 +54,38 @@ export class Erc20Wrapper {
    * Returns ERC20 token symbol
    * @returns ERC20 token symbol
    */
-  async getSymbol() {
-    return await this._contract.symbol();
+  async getSymbol(): Promise<string> {
+    try {
+      return await this._contract.symbol();
+    } catch (e: unknown) {
+      // A reverted call on a nonexistent contract (e.g. the reward token is not
+      // deployed on the configured network) surfaces as an empty CALL_EXCEPTION
+      // without any human readable reason. Translate it into a clear message.
+      if (
+        typeof e === "object" &&
+        e !== null &&
+        "code" in e &&
+        (e as { code?: string }).code === ethers.errors.CALL_EXCEPTION
+      ) {
+        throw new Error(
+          `This token \`${this._contract.address}\` was not found on network ID \`${await this._getNetworkId()}\`.`
+        );
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Returns the chain ID of the network the underlying contract is attached to,
+   * falling back to "unknown" if it cannot be determined.
+   * @returns chain ID of the network
+   */
+  private async _getNetworkId(): Promise<number | string> {
+    try {
+      return (await this._contract.provider.getNetwork()).chainId;
+    } catch {
+      return "unknown";
+    }
   }
 
   /**

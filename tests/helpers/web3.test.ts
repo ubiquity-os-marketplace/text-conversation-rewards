@@ -103,4 +103,38 @@ describe("web3.ts", () => {
         "0xff39fa6eacfd5147a5fae772f93dc9b47d97c684423b2ccd44a4d3516b5d238f246db6fc0690e269f5ee1a15761a29c9e8347072b291db716cfdfb0488b1be141c",
     } as BatchTransferPermit);
   }, 120000);
+
+  it("Should throw a readable error when the token does not exist on the configured network", async () => {
+    const tokenAddress = "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d"; // WXDAI, only exists on network 100
+    const callException = Object.assign(
+      new Error(
+        'call revert exception [ See: https://links.ethers.org/v5-errors-CALL_EXCEPTION ] (method="symbol()", data="0x", errorArgs=null, errorName=null, errorSignature=null, reason=null, code=CALL_EXCEPTION, version=abi/5.7.0)'
+      ),
+      { code: ethers.errors.CALL_EXCEPTION }
+    );
+    const contractWithoutToken = {
+      address: tokenAddress,
+      symbol: jest.fn().mockImplementation(() => Promise.reject(callException)),
+      provider: new MockProvider(1), // network 1 has no WXDAI deployed
+    };
+    const wrapper = new Erc20Wrapper(contractWithoutToken as unknown as ethers.Contract);
+
+    const thrown = await wrapper.getSymbol().catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toEqual(`This token \`${tokenAddress}\` was not found on network ID \`1\`.`);
+    expect(contractWithoutToken.symbol).toHaveBeenCalledTimes(1);
+  }, 120000);
+
+  it("Should rethrow non CALL_EXCEPTION errors from getSymbol unchanged", async () => {
+    const networkError = Object.assign(new Error("missing network"), { code: ethers.errors.NETWORK_ERROR });
+    const failingContract = {
+      address: "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d",
+      symbol: jest.fn().mockImplementation(() => Promise.reject(networkError)),
+      provider: mockProvider,
+    };
+    const wrapper = new Erc20Wrapper(failingContract as unknown as ethers.Contract);
+
+    const thrown = await wrapper.getSymbol().catch((e: unknown) => e);
+    expect(thrown).toBe(networkError);
+  }, 120000);
 });
